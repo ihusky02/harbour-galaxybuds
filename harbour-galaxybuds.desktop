@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Galaxy Buds
+Icon=harbour-galaxybuds
+Exec=sailfish-qml harbour-galaxybuds
+Categories=AudioVideo;Utility;
+Comment=Native Sailfish OS client for Samsung Galaxy Buds3 Pro
+
+[X-Sailjail]
+Sandboxing=Disabled
