@@ -293,6 +293,88 @@ Page {
                 onClicked: appWindow.setGamingMode(!checked)
             }
 
+            // --- Android & Media Playback Control ---
+            SectionHeader {
+                text: "Android & media playback"
+            }
+
+            Rectangle {
+                x: Theme.horizontalPageMargin
+                width: parent.width - Theme.horizontalPageMargin * 2
+                height: mediaCol.height + Theme.paddingLarge
+                radius: Theme.paddingSmall
+                color: Theme.rgba(Theme.highlightBackgroundColor, 0.14)
+
+                Column {
+                    id: mediaCol
+                    anchors {
+                        left: parent.left
+                        right: parent.right
+                        verticalCenter: parent.verticalCenter
+                        margins: Theme.paddingMedium
+                    }
+                    spacing: Theme.paddingSmall
+
+                    Label {
+                        width: parent.width
+                        text: appWindow.mediaActive
+                              ? ((appWindow.mediaApp || "Android Media") + (appWindow.mediaPlaying ? " • Playing" : " • Paused"))
+                              : (appWindow.mediaAvailable ? "No active Android media player" : "Media playback controls")
+                        font.pixelSize: Theme.fontSizeExtraSmall
+                        color: appWindow.mediaPlaying ? Theme.highlightColor : Theme.secondaryColor
+                        truncationMode: TruncationMode.Fade
+                    }
+
+                    Label {
+                        visible: appWindow.mediaTitle.length > 0
+                        width: parent.width
+                        text: appWindow.mediaTitle
+                        font.pixelSize: Theme.fontSizeMedium
+                        color: Theme.primaryColor
+                        truncationMode: TruncationMode.Fade
+                    }
+
+                    Label {
+                        visible: appWindow.mediaArtist.length > 0
+                        width: parent.width
+                        text: appWindow.mediaArtist + (appWindow.mediaAlbum.length > 0 ? " — " + appWindow.mediaAlbum : "")
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.secondaryColor
+                        truncationMode: TruncationMode.Fade
+                    }
+
+                    Row {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        spacing: Theme.paddingLarge * 1.5
+
+                        IconButton {
+                            icon.source: "image://theme/icon-m-previous"
+                            onClicked: appWindow.mediaPrevious()
+                        }
+
+                        IconButton {
+                            icon.source: appWindow.mediaPlaying
+                                         ? "image://theme/icon-m-pause"
+                                         : "image://theme/icon-m-play"
+                            onClicked: appWindow.mediaPlayPause()
+                        }
+
+                        IconButton {
+                            icon.source: "image://theme/icon-m-next"
+                            onClicked: appWindow.mediaNext()
+                        }
+                    }
+                }
+            }
+
+            TextSwitch {
+                automaticCheck: false
+                checked: appWindow.androidMediaControl
+                text: "Control Android media players"
+                description: "Route earbud stem pinches (1x Play/Pause, 2x Next, 3x Previous) & auto-pause to YouTube Music, Spotify, and other Android apps"
+                onClicked: appWindow.setAndroidMediaControl(!checked)
+            }
+
             // --- Controls & Extras ---
             SectionHeader {
                 text: "Controls & features"

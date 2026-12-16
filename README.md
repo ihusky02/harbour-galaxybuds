@@ -9,7 +9,7 @@
   Pure QML + Python (PyOtherSide) &bull; Direct BlueZ 5 RFCOMM/SPP &bull; Active Cover
 </p>
 
-> **Latest Update (`v0.2.0` — December 16, 2026):** Fixed `NameError: name 'buds_backend' is not defined` and empty paired-device lists on Sailfish OS devices without `python3-dbus`/`python3-gobject`, and added individual stem pinch toggles (including double pinch for next track and triple pinch for previous track). To update, pull the latest changes with `git pull` inside your `harbour-galaxybuds` folder and re-run `./install.sh root@192.168.2.15` from your PC (or `devel-su ./install.sh` directly on your phone). Then simply reopen the **Galaxy Buds** app from the Sailfish OS App Grid.
+> **Latest Update (`v0.3.0` — December 16, 2026):** Added full **Android & Sailfish media playback control** (including YouTube Music, Spotify, VLC, and other Android players) right inside the app and Active Cover—with live track metadata, Previous / Play-Pause / Next buttons, automatic pause on earbud removal, and seamless BlueZ AVRCP/MPRIS2 stem-pinch routing (1x Play/Pause, 2x Next, 3x Previous). To update, pull the latest changes with `git pull` inside your `harbour-galaxybuds` folder and re-run `./install.sh root@192.168.2.15` from your PC (or `devel-su ./install.sh` directly on your phone). Then simply reopen the **Galaxy Buds** app from the Sailfish OS App Grid.
 
 ---
 
@@ -45,6 +45,10 @@ Captured live on a Fairphone 5 running Sailfish OS 5.0:
 - **Sound & Equalizer**
   - 6 built-in EQ presets: `Normal`, `Bass boost`, `Soft`, `Dynamic`, `Clear`, `Treble boost`.
   - **Gaming mode** (low-latency audio mode).
+- **Android & Sailfish Media Playback Control**
+  - Displays live **Now Playing** metadata (app name, song title, artist, album) for Android media players such as **YouTube Music** and Spotify (via `FP5-AppSupport`'s `/run/fp5-appsupport/media.sock`) as well as Sailfish OS MPRIS2 players.
+  - Built-in **Previous / Play-Pause / Next** controls on the main page and Active Cover, plus an enable/disable toggle (**Control Android media players**) that coordinates with `fp5-appsupport-mediad` and BlueZ `mpris-proxy` so physical 1x/2x/3x stem pinches control Android playback even with the screen off.
+  - Automatic pause on earbud removal also pauses active Android media playback when enabled.
 - **Controls & Extras**
   - **Lock touch & pinch controls** on the Buds3 Pro stems.
   - **Individual stem pinch gestures:** Single pinch (**Play / Pause**), Double pinch (**Next track** / answer & end calls), Triple pinch (**Previous track**), and Pinch & hold (**Noise controls**).

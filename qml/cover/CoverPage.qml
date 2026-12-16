@@ -81,13 +81,27 @@ CoverBackground {
             font.pixelSize: Theme.fontSizeExtraSmall
             color: Theme.secondaryColor
         }
+
+        Label {
+            visible: appWindow.mediaActive && appWindow.mediaTitle.length > 0
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            text: appWindow.mediaTitle
+            font.pixelSize: Theme.fontSizeExtraSmall
+            color: Theme.highlightColor
+            truncationMode: TruncationMode.Fade
+        }
     }
 
     CoverActionList {
         CoverAction {
-            iconSource: appWindow.connected ? "image://theme/icon-cover-next" : "image://theme/icon-cover-refresh"
+            iconSource: appWindow.mediaActive
+                        ? (appWindow.mediaPlaying ? "image://theme/icon-cover-pause" : "image://theme/icon-cover-play")
+                        : (appWindow.connected ? "image://theme/icon-cover-next" : "image://theme/icon-cover-refresh")
             onTriggered: {
-                if (appWindow.connected) {
+                if (appWindow.mediaActive) {
+                    appWindow.mediaPlayPause();
+                } else if (appWindow.connected) {
                     appWindow.cycleNoiseControl();
                 } else {
                     appWindow.connectDevice(appWindow.deviceMac);
@@ -95,8 +109,14 @@ CoverBackground {
             }
         }
         CoverAction {
-            iconSource: "image://theme/icon-cover-refresh"
-            onTriggered: appWindow.refreshDevices()
+            iconSource: appWindow.mediaActive ? "image://theme/icon-cover-next" : "image://theme/icon-cover-refresh"
+            onTriggered: {
+                if (appWindow.mediaActive) {
+                    appWindow.mediaNext();
+                } else {
+                    appWindow.refreshDevices();
+                }
+            }
         }
     }
 }

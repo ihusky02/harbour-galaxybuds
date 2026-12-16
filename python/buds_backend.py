@@ -12,10 +12,12 @@ Implements the exact binary SPP protocol from TimSchneeb/GalaxyBudsClient:
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import threading
@@ -114,6 +116,95 @@ NOISE_MODE_LABELS = {
     2: "Ambient sound",
     3: "Adaptive",
 }
+
+# Android / Sailfish media playback bridge
+FP5_MEDIA_SOCK_PATH = "/run/fp5-appsupport/media.sock"
+ANDROID_MEDIA_CFG_PATH = os.path.expanduser("~/.config/harbour-galaxybuds/android_media_enabled")
+
+
+def _read_android_media_enabled() -> bool:
+    try:
+        if os.path.isfile(ANDROID_MEDIA_CFG_PATH):
+            with open(ANDROID_MEDIA_CFG_PATH, "r", encoding="utf-8") as fh:
+                val = fh.read().strip().lower()
+                return val not in ("0", "false", "off", "no")
+    except OSError:
+        pass
+    return True
+
+
+def _write_android_media_enabled(enabled: bool) -> None:
+    try:
+        os.makedirs(os.path.dirname(ANDROID_MEDIA_CFG_PATH), exist_ok=True)
+        with open(ANDROID_MEDIA_CFG_PATH, "w", encoding="utf-8") as fh:
+            fh.write("1\n" if enabled else "0\n")
+    except OSError:
+        pass
+
+
+def _fp5_media_rpc(req: Dict[str, Any], timeout: float = 2.5) -> Optional[Dict[str, Any]]:
+    if not os.path.exists(FP5_MEDIA_SOCK_PATH):
+        return None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(FP5_MEDIA_SOCK_PATH)
+        sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        data = b""
+        while len(data) < 16384:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if b"\n" in data:
+                break
+        sock.close()
+        if data:
+            return json.loads(data.decode("utf-8", errors="ignore").splitlines()[0])
+    except Exception:
+        pass
+    return None
+
+
+def _mpris_session_cmd(method: str) -> bool:
+    """Fallback: send MPRIS2 Player method to any active Sailfish/AppSupport MPRIS player."""
+    dbus_send = shutil.which("dbus-send")
+    if not dbus_send:
+        return False
+    try:
+        res = subprocess.run(
+            [
+                dbus_send,
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.ListNames",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        names = re.findall(r'"(org\.mpris\.MediaPlayer2\.[^"]+)"', res.stdout or "")
+        for svc in names:
+            subprocess.run(
+                [
+                    dbus_send,
+                    "--session",
+                    f"--dest={svc}",
+                    "/org/mpris/MediaPlayer2",
+                    f"org.mpris.MediaPlayer2.Player.{method}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -553,9 +644,19 @@ class GalaxyBudsController:
             "lightingControl": 0,
             "firmware": "",
             "devices": [],
+            "androidMediaControl": _read_android_media_enabled(),
+            "mediaAvailable": os.path.exists(FP5_MEDIA_SOCK_PATH),
+            "mediaActive": False,
+            "mediaPlaying": False,
+            "mediaApp": "",
+            "mediaTitle": "",
+            "mediaArtist": "",
+            "mediaAlbum": "",
         }
 
+        self._media_stop = threading.Event()
         self._init_dbus_loop()
+        threading.Thread(target=self._media_poll_loop, daemon=True).start()
 
     def _emit(self) -> None:
         if pyotherside is not None:
@@ -853,8 +954,21 @@ class GalaxyBudsController:
                     pl_l = 5
                 if self.state["chargingR"]:
                     pl_r = 5
+            prev_in_ear = (1 if self.state.get("placementL") == "In ear" else 0) + (
+                1 if self.state.get("placementR") == "In ear" else 0
+            )
             self.state["placementL"] = PLACEMENT_LABELS.get(pl_l, "Unknown")
             self.state["placementR"] = PLACEMENT_LABELS.get(pl_r, "Unknown")
+            new_in_ear = (1 if self.state["placementL"] == "In ear" else 0) + (
+                1 if self.state["placementR"] == "In ear" else 0
+            )
+            if (
+                self.state.get("autoPause")
+                and self.state.get("androidMediaControl")
+                and self.state.get("mediaPlaying")
+                and prev_in_ear > new_in_ear
+            ):
+                threading.Thread(target=self.media_dispatch, args=("pause",), daemon=True).start()
             changed = True
 
         elif msg_id == MSG_EXTENDED_STATUS_UPDATED and len(p) >= 25:
@@ -907,8 +1021,21 @@ class GalaxyBudsController:
             if len(p) >= 53:
                 self.state["sirenDetect"] = bool(p[52])
 
+            prev_in_ear = (1 if self.state.get("placementL") == "In ear" else 0) + (
+                1 if self.state.get("placementR") == "In ear" else 0
+            )
             self.state["placementL"] = PLACEMENT_LABELS.get(pl_l, "Unknown")
             self.state["placementR"] = PLACEMENT_LABELS.get(pl_r, "Unknown")
+            new_in_ear = (1 if self.state["placementL"] == "In ear" else 0) + (
+                1 if self.state["placementR"] == "In ear" else 0
+            )
+            if (
+                self.state.get("autoPause")
+                and self.state.get("androidMediaControl")
+                and self.state.get("mediaPlaying")
+                and prev_in_ear > new_in_ear
+            ):
+                threading.Thread(target=self.media_dispatch, args=("pause",), daemon=True).start()
             changed = True
 
         elif msg_id == MSG_NOISE_CONTROLS_UPDATE and len(p) >= 1:
@@ -1078,6 +1205,79 @@ class GalaxyBudsController:
             self.state["findMyBuds"] = bool(active)
             self._emit()
 
+    # --- Android & Sailfish Media Control ---
+
+    def _apply_media_status(self, st: Optional[Dict[str, Any]]) -> bool:
+        if not st:
+            new_vals = {
+                "mediaAvailable": os.path.exists(FP5_MEDIA_SOCK_PATH),
+                "mediaActive": False,
+                "mediaPlaying": False,
+                "mediaApp": "",
+                "mediaTitle": "",
+                "mediaArtist": "",
+                "mediaAlbum": "",
+            }
+        else:
+            new_vals = {
+                "mediaAvailable": bool(st.get("available", False)),
+                "mediaActive": bool(st.get("active", False)),
+                "mediaPlaying": bool(st.get("playing", False)),
+                "mediaApp": str(st.get("app", "") or ""),
+                "mediaTitle": str(st.get("title", "") or ""),
+                "mediaArtist": str(st.get("artist", "") or ""),
+                "mediaAlbum": str(st.get("album", "") or ""),
+            }
+        changed = False
+        for k, v in new_vals.items():
+            if self.state.get(k) != v:
+                self.state[k] = v
+                changed = True
+        if changed:
+            self._emit()
+        return changed
+
+    def _media_poll_loop(self) -> None:
+        while not self._media_stop.is_set():
+            try:
+                st = _fp5_media_rpc({"cmd": "status"}, timeout=2.5)
+                self._apply_media_status(st)
+            except Exception:
+                pass
+            self._media_stop.wait(2.5)
+
+    def refresh_media(self) -> None:
+        def _run() -> None:
+            st = _fp5_media_rpc({"cmd": "status", "force": True}, timeout=3.0)
+            self._apply_media_status(st)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def set_android_media_control(self, enabled: bool) -> None:
+        val = bool(enabled)
+        _write_android_media_enabled(val)
+        self.state["androidMediaControl"] = val
+        self._emit()
+
+    def media_dispatch(self, key: str) -> None:
+        def _run() -> None:
+            st = _fp5_media_rpc({"cmd": "dispatch", "key": key}, timeout=4.0)
+            if st is not None:
+                self._apply_media_status(st)
+                return
+            mpris_map = {
+                "play-pause": "PlayPause",
+                "play": "Play",
+                "pause": "Pause",
+                "next": "Next",
+                "previous": "Previous",
+                "stop": "Stop",
+            }
+            if key in mpris_map:
+                _mpris_session_cmd(mpris_map[key])
+
+        threading.Thread(target=_run, daemon=True).start()
+
 
 _CONTROLLER: Optional[GalaxyBudsController] = None
 
@@ -1182,3 +1382,23 @@ def set_seamless_connection(enabled: bool) -> None:
 
 def set_find_my_buds(active: bool) -> None:
     _ctrl().set_find_my_buds(active)
+
+
+def set_android_media_control(enabled: bool) -> None:
+    _ctrl().set_android_media_control(enabled)
+
+
+def media_play_pause() -> None:
+    _ctrl().media_dispatch("play-pause")
+
+
+def media_next() -> None:
+    _ctrl().media_dispatch("next")
+
+
+def media_previous() -> None:
+    _ctrl().media_dispatch("previous")
+
+
+def media_refresh() -> None:
+    _ctrl().refresh_media()

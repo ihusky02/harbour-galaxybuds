@@ -48,6 +48,15 @@ ApplicationWindow {
     property string firmware: ""
     property var btDevices: []
 
+    property bool androidMediaControl: true
+    property bool mediaAvailable: false
+    property bool mediaActive: false
+    property bool mediaPlaying: false
+    property string mediaApp: ""
+    property string mediaTitle: ""
+    property string mediaArtist: ""
+    property string mediaAlbum: ""
+
     property bool backendReady: false
     property bool syncingFromBackend: false
 
@@ -88,6 +97,14 @@ ApplicationWindow {
         findMyBuds = !!s.findMyBuds;
         if (s.firmware !== undefined) firmware = s.firmware;
         if (s.devices !== undefined) btDevices = s.devices;
+        if (s.androidMediaControl !== undefined) androidMediaControl = !!s.androidMediaControl;
+        if (s.mediaAvailable !== undefined) mediaAvailable = !!s.mediaAvailable;
+        if (s.mediaActive !== undefined) mediaActive = !!s.mediaActive;
+        if (s.mediaPlaying !== undefined) mediaPlaying = !!s.mediaPlaying;
+        if (s.mediaApp !== undefined) mediaApp = s.mediaApp;
+        if (s.mediaTitle !== undefined) mediaTitle = s.mediaTitle;
+        if (s.mediaArtist !== undefined) mediaArtist = s.mediaArtist;
+        if (s.mediaAlbum !== undefined) mediaAlbum = s.mediaAlbum;
         syncingFromBackend = false;
     }
 
@@ -149,6 +166,11 @@ ApplicationWindow {
     function setAutoPause(v) { if (!syncingFromBackend) _call("set_auto_pause", [v]); }
     function setSeamlessConnection(v) { if (!syncingFromBackend) _call("set_seamless_connection", [v]); }
     function setFindMyBuds(v) { if (!syncingFromBackend) _call("set_find_my_buds", [v]); }
+    function setAndroidMediaControl(v) { if (!syncingFromBackend) _call("set_android_media_control", [v]); }
+    function mediaPlayPause() { _call("media_play_pause", []); }
+    function mediaNext() { _call("media_next", []); }
+    function mediaPrevious() { _call("media_previous", []); }
+    function mediaRefresh() { _call("media_refresh", []); }
 
     Component.onDestruction: {
         if (backendReady) {
