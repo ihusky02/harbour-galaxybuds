@@ -25,7 +25,13 @@ if [[ -n "$TARGET" ]]; then
         scp -q "$SCRIPT_DIR/icons/${sz}x${sz}/harbour-galaxybuds.png" \
             "${TARGET}:/usr/share/icons/hicolor/${sz}x${sz}/apps/"
     done
-    ssh "$TARGET" 'chmod 644 \
+    ssh "$TARGET" 'chmod 755 \
+        /usr/share/harbour-galaxybuds \
+        /usr/share/harbour-galaxybuds/qml \
+        /usr/share/harbour-galaxybuds/qml/pages \
+        /usr/share/harbour-galaxybuds/qml/cover \
+        /usr/share/harbour-galaxybuds/python && \
+        chmod 644 \
         /usr/share/harbour-galaxybuds/qml/harbour-galaxybuds.qml \
         /usr/share/harbour-galaxybuds/qml/pages/MainPage.qml \
         /usr/share/harbour-galaxybuds/qml/cover/CoverPage.qml \
@@ -35,6 +41,9 @@ if [[ -n "$TARGET" ]]; then
     echo "Done! Launch 'Galaxy Buds' from the Sailfish OS App Grid."
 else
     echo "Installing harbour-galaxybuds locally..."
+    install -dm755 /usr/share/harbour-galaxybuds/qml/pages \
+        /usr/share/harbour-galaxybuds/qml/cover \
+        /usr/share/harbour-galaxybuds/python
     install -Dm644 "$SCRIPT_DIR/qml/harbour-galaxybuds.qml" /usr/share/harbour-galaxybuds/qml/harbour-galaxybuds.qml
     install -Dm644 "$SCRIPT_DIR/qml/pages/MainPage.qml" /usr/share/harbour-galaxybuds/qml/pages/MainPage.qml
     install -Dm644 "$SCRIPT_DIR/qml/cover/CoverPage.qml" /usr/share/harbour-galaxybuds/qml/cover/CoverPage.qml
@@ -45,5 +54,8 @@ else
             "/usr/share/icons/hicolor/${sz}x${sz}/apps/harbour-galaxybuds.png"
     done
     update-desktop-database /usr/share/applications 2>/dev/null || true
+    if ! rpm -q pyotherside-qml-plugin-python3-qt5 >/dev/null 2>&1; then
+        echo "Note: install pyotherside if not present: pkcon install pyotherside-qml-plugin-python3-qt5"
+    fi
     echo "Done! Launch 'Galaxy Buds' from the Sailfish OS App Grid."
 fi

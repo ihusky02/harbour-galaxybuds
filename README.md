@@ -45,6 +45,7 @@ Captured live on a Fairphone 5 running Sailfish OS 5.0:
   - **Gaming mode** (low-latency audio mode).
 - **Controls & Extras**
   - **Lock touch & pinch controls** on the Buds3 Pro stems.
+  - **Individual stem pinch gestures:** Single pinch (**Play / Pause**), Double pinch (**Next track** / answer & end calls), Triple pinch (**Previous track**), and Pinch & hold (**Noise controls**).
   - **Auto-pause when earbud removed**.
   - **Ambient sound during calls** (sidetone).
   - **Seamless earbud connection**.
@@ -67,7 +68,7 @@ On your Sailfish OS device:
 
 - `libsailfishapp-launcher` (`/usr/bin/sailfish-qml`)
 - `pyotherside-qml-plugin-python3-qt5`
-- `python3-dbus` & `python3-gobject` (pre-installed on Sailfish OS)
+- *(Optional)* `python3-dbus` & `python3-gobject` — used automatically when installed; if absent, the backend falls back seamlessly to Sailfish OS's built-in BlueZ D-Bus CLI + direct Linux `AF_BLUETOOTH` RFCOMM sockets.
 
 Install missing packages via `pkcon`:
 

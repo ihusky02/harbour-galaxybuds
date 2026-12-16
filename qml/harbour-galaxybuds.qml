@@ -36,6 +36,10 @@ ApplicationWindow {
 
     property int equalizerMode: 0
     property bool touchpadLock: false
+    property bool singleTapOn: true
+    property bool doubleTapOn: true
+    property bool tripleTapOn: true
+    property bool touchHoldOn: true
     property bool gamingMode: false
     property bool sidetone: false
     property bool autoPause: false
@@ -44,6 +48,7 @@ ApplicationWindow {
     property string firmware: ""
     property var btDevices: []
 
+    property bool backendReady: false
     property bool syncingFromBackend: false
 
     function applyState(s) {
@@ -72,6 +77,10 @@ ApplicationWindow {
         sirenDetect = !!s.sirenDetect;
         if (s.equalizerMode !== undefined) equalizerMode = s.equalizerMode;
         touchpadLock = !!s.touchpadLock;
+        if (s.singleTapOn !== undefined) singleTapOn = !!s.singleTapOn;
+        if (s.doubleTapOn !== undefined) doubleTapOn = !!s.doubleTapOn;
+        if (s.tripleTapOn !== undefined) tripleTapOn = !!s.tripleTapOn;
+        if (s.touchHoldOn !== undefined) touchHoldOn = !!s.touchHoldOn;
         gamingMode = !!s.gamingMode;
         sidetone = !!s.sidetone;
         autoPause = !!s.autoPause;
@@ -85,11 +94,15 @@ ApplicationWindow {
     Python {
         id: py
         Component.onCompleted: {
-            addImportPath(Qt.resolvedUrl("../python"));
+            var pyUrl = Qt.resolvedUrl("../python").toString();
+            var pyPath = pyUrl.indexOf("file://") === 0 ? pyUrl.slice(7) : pyUrl;
+            addImportPath(pyPath);
+            addImportPath("/usr/share/harbour-galaxybuds/python");
             setHandler("stateChanged", function(st) {
                 appWindow.applyState(st);
             });
             importModule("buds_backend", function() {
+                appWindow.backendReady = true;
                 call("buds_backend.init", [], function(st) {
                     appWindow.applyState(st);
                     // Auto-connect if paired Galaxy Buds are present
@@ -109,26 +122,37 @@ ApplicationWindow {
         }
     }
 
-    function refreshDevices() { py.call("buds_backend.refresh_devices", [], function() {}); }
-    function connectDevice(mac) { py.call("buds_backend.connect", [mac || ""], function() {}); }
-    function disconnectDevice() { py.call("buds_backend.disconnect", [], function() {}); }
-    function setNoiseControl(m) { if (!syncingFromBackend) py.call("buds_backend.set_noise_control", [m], function() {}); }
-    function cycleNoiseControl() { py.call("buds_backend.cycle_noise_control", [], function() {}); }
-    function setAmbientVolume(v) { if (!syncingFromBackend) py.call("buds_backend.set_ambient_volume", [v], function() {}); }
-    function setExtraHighAmbient(v) { if (!syncingFromBackend) py.call("buds_backend.set_extra_high_ambient", [v], function() {}); }
-    function setAncLevel(v) { if (!syncingFromBackend) py.call("buds_backend.set_anc_level", [v], function() {}); }
-    function setAncOneEarbud(v) { if (!syncingFromBackend) py.call("buds_backend.set_anc_one_earbud", [v], function() {}); }
-    function setVoiceDetect(v) { if (!syncingFromBackend) py.call("buds_backend.set_voice_detect", [v], function() {}); }
-    function setSirenDetect(v) { if (!syncingFromBackend) py.call("buds_backend.set_siren_detect", [v], function() {}); }
-    function setEqualizer(m) { if (!syncingFromBackend) py.call("buds_backend.set_equalizer", [m], function() {}); }
-    function setTouchLock(v) { if (!syncingFromBackend) py.call("buds_backend.set_touch_lock", [v], function() {}); }
-    function setGamingMode(v) { if (!syncingFromBackend) py.call("buds_backend.set_gaming_mode", [v], function() {}); }
-    function setSidetone(v) { if (!syncingFromBackend) py.call("buds_backend.set_sidetone", [v], function() {}); }
-    function setAutoPause(v) { if (!syncingFromBackend) py.call("buds_backend.set_auto_pause", [v], function() {}); }
-    function setSeamlessConnection(v) { if (!syncingFromBackend) py.call("buds_backend.set_seamless_connection", [v], function() {}); }
-    function setFindMyBuds(v) { if (!syncingFromBackend) py.call("buds_backend.set_find_my_buds", [v], function() {}); }
+    function _call(fn, args) {
+        if (!backendReady) return;
+        py.call("buds_backend." + fn, args || [], function() {});
+    }
+
+    function refreshDevices() { _call("refresh_devices", []); }
+    function connectDevice(mac) { _call("connect", [mac || ""]); }
+    function disconnectDevice() { _call("disconnect", []); }
+    function setNoiseControl(m) { if (!syncingFromBackend) _call("set_noise_control", [m]); }
+    function cycleNoiseControl() { _call("cycle_noise_control", []); }
+    function setAmbientVolume(v) { if (!syncingFromBackend) _call("set_ambient_volume", [v]); }
+    function setExtraHighAmbient(v) { if (!syncingFromBackend) _call("set_extra_high_ambient", [v]); }
+    function setAncLevel(v) { if (!syncingFromBackend) _call("set_anc_level", [v]); }
+    function setAncOneEarbud(v) { if (!syncingFromBackend) _call("set_anc_one_earbud", [v]); }
+    function setVoiceDetect(v) { if (!syncingFromBackend) _call("set_voice_detect", [v]); }
+    function setSirenDetect(v) { if (!syncingFromBackend) _call("set_siren_detect", [v]); }
+    function setEqualizer(m) { if (!syncingFromBackend) _call("set_equalizer", [m]); }
+    function setTouchLock(v) { if (!syncingFromBackend) _call("set_touch_lock", [v]); }
+    function setSingleTap(v) { if (!syncingFromBackend) _call("set_single_tap", [v]); }
+    function setDoubleTap(v) { if (!syncingFromBackend) _call("set_double_tap", [v]); }
+    function setTripleTap(v) { if (!syncingFromBackend) _call("set_triple_tap", [v]); }
+    function setTouchHold(v) { if (!syncingFromBackend) _call("set_touch_hold", [v]); }
+    function setGamingMode(v) { if (!syncingFromBackend) _call("set_gaming_mode", [v]); }
+    function setSidetone(v) { if (!syncingFromBackend) _call("set_sidetone", [v]); }
+    function setAutoPause(v) { if (!syncingFromBackend) _call("set_auto_pause", [v]); }
+    function setSeamlessConnection(v) { if (!syncingFromBackend) _call("set_seamless_connection", [v]); }
+    function setFindMyBuds(v) { if (!syncingFromBackend) _call("set_find_my_buds", [v]); }
 
     Component.onDestruction: {
-        py.call("buds_backend.disconnect", [], function() {});
+        if (backendReady) {
+            py.call("buds_backend.disconnect", [], function() {});
+        }
     }
 }

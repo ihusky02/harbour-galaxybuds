@@ -308,6 +308,42 @@ Page {
             }
 
             TextSwitch {
+                enabled: appWindow.connected && !appWindow.touchpadLock
+                automaticCheck: false
+                checked: appWindow.singleTapOn
+                text: "Single pinch: Play / Pause"
+                description: "Pinch once to play or pause media"
+                onClicked: appWindow.setSingleTap(!checked)
+            }
+
+            TextSwitch {
+                enabled: appWindow.connected && !appWindow.touchpadLock
+                automaticCheck: false
+                checked: appWindow.doubleTapOn
+                text: "Double pinch: Next track"
+                description: "Quickly pinch twice to skip forward to the next track (and answer/end calls)"
+                onClicked: appWindow.setDoubleTap(!checked)
+            }
+
+            TextSwitch {
+                enabled: appWindow.connected && !appWindow.touchpadLock
+                automaticCheck: false
+                checked: appWindow.tripleTapOn
+                text: "Triple pinch: Previous track"
+                description: "Quickly pinch three times to go back to the previous track"
+                onClicked: appWindow.setTripleTap(!checked)
+            }
+
+            TextSwitch {
+                enabled: appWindow.connected && !appWindow.touchpadLock
+                automaticCheck: false
+                checked: appWindow.touchHoldOn
+                text: "Pinch & hold: Noise controls"
+                description: "Pinch and hold the stem to cycle noise control modes"
+                onClicked: appWindow.setTouchHold(!checked)
+            }
+
+            TextSwitch {
                 enabled: appWindow.connected
                 automaticCheck: false
                 checked: appWindow.autoPause
