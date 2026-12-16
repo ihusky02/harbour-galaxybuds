@@ -9,6 +9,8 @@
   Pure QML + Python (PyOtherSide) &bull; Direct BlueZ 5 RFCOMM/SPP &bull; Active Cover
 </p>
 
+> **Latest Update (`v0.2.0` — December 16, 2026):** Fixed `NameError: name 'buds_backend' is not defined` and empty paired-device lists on Sailfish OS devices without `python3-dbus`/`python3-gobject`, and added individual stem pinch toggles (including double pinch for next track and triple pinch for previous track). To update, pull the latest changes with `git pull` inside your `harbour-galaxybuds` folder and re-run `./install.sh root@192.168.2.15` from your PC (or `devel-su ./install.sh` directly on your phone). Then simply reopen the **Galaxy Buds** app from the Sailfish OS App Grid.
+
 ---
 
 ## Overview
