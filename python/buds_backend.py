@@ -12,6 +12,8 @@ Implements the exact binary SPP protocol from TimSchneeb/GalaxyBudsClient:
 from __future__ import annotations
 
 import ctypes
+import errno
+import fcntl
 import json
 import os
 import re
@@ -45,7 +47,29 @@ UUID_SPP_NEW = "2e73a4ad-332d-41fc-90e2-16bef06523f2"
 UUID_SPP_STANDARD = "00001101-0000-1000-8000-00805f9b34fb"
 UUID_SPP_LEGACY = "00001102-0000-1000-8000-00805f9b34fd"
 
-PROFILE_OBJ_PATH = "/org/sailfishos/galaxybuds/profile"
+PROFILE_OBJ_PREFIX = "/org/sailfishos/galaxybuds/profile"
+LOG_PATH = os.path.expanduser("~/.cache/harbour-galaxybuds/connection.log")
+
+
+def _log(msg: str) -> None:
+    """Append a lightweight diagnostic line (auto-trimmed to <= 64 KB)."""
+    try:
+        log_dir = os.path.dirname(LOG_PATH)
+        os.makedirs(log_dir, exist_ok=True)
+        if os.path.isfile(LOG_PATH) and os.path.getsize(LOG_PATH) > 65536:
+            with open(LOG_PATH, "rb") as rf:
+                rf.seek(-32768, os.SEEK_END)
+                tail = rf.read()
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1 :]
+            with open(LOG_PATH, "wb") as wf:
+                wf.write(tail)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
 
 # Exact framing bytes from GalaxyBudsClient/Message/SppMessageEnums.cs
 SOM = 0xFD
@@ -268,37 +292,323 @@ def decode_spp_stream(buf: bytearray) -> List[Tuple[int, bytes]]:
     return out
 
 
-def _open_rfcomm_direct(mac: str, channel: int, timeout_sec: int = 2) -> int:
-    """Fallback direct Linux AF_BLUETOOTH RFCOMM socket connect via libc ctypes."""
+_LIBC: Any = None
+
+
+def _get_libc() -> Any:
+    global _LIBC
+    if _LIBC is None:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        libc.socket.restype = ctypes.c_int
+        libc.connect.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        libc.connect.restype = ctypes.c_int
+        libc.getsockopt.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        libc.getsockopt.restype = ctypes.c_int
+        _LIBC = libc
+    return _LIBC
+
+
+def _set_fd_nonblock(fd: int, nonblock: bool) -> None:
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    if nonblock:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    else:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+
+
+def _connect_bt_fd_nonblock(sock_type: int, proto: int, sockaddr: bytes, timeout_sec: float) -> Tuple[int, int]:
+    """Open & connect a raw Linux AF_BLUETOOTH socket with portable non-blocking timeout.
+
+    Returns (fd, err) where fd >= 0 on success (switched back to blocking mode,
+    with NO SO_RCVTIMEO/SO_SNDTIMEO left set) or (-1, errno) on failure.
+    """
+    AF_BLUETOOTH = 31
+    libc = _get_libc()
+    fd = libc.socket(AF_BLUETOOTH, sock_type, proto)
+    if fd < 0:
+        return -1, ctypes.get_errno()
+
+    try:
+        _set_fd_nonblock(fd, True)
+        buf = ctypes.create_string_buffer(sockaddr, len(sockaddr))
+        ctypes.set_errno(0)
+        rc = libc.connect(fd, buf, len(sockaddr))
+        if rc != 0:
+            err = ctypes.get_errno()
+            if err != errno.EINPROGRESS:
+                os.close(fd)
+                return -1, err
+            _, wlist, xlist = select.select([], [fd], [fd], max(0.2, float(timeout_sec)))
+            if not wlist and not xlist:
+                os.close(fd)
+                return -1, errno.ETIMEDOUT
+            so_err = ctypes.c_int(0)
+            optlen = ctypes.c_uint32(ctypes.sizeof(so_err))
+            if libc.getsockopt(fd, socket.SOL_SOCKET, socket.SO_ERROR, ctypes.byref(so_err), ctypes.byref(optlen)) != 0:
+                err2 = ctypes.get_errno() or errno.EIO
+                os.close(fd)
+                return -1, err2
+            if so_err.value != 0:
+                os.close(fd)
+                return -1, int(so_err.value)
+        _set_fd_nonblock(fd, False)
+        return fd, 0
+    except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return -1, exc.errno or errno.EIO
+
+
+def _open_rfcomm_direct(mac: str, channel: int, timeout_sec: float = 2.5) -> Tuple[int, int]:
+    """Open a blocking Linux AF_BLUETOOTH RFCOMM fd (native socket first, ctypes fallback)."""
+    # Fast path: Python stdlib AF_BLUETOOTH (if compiled with BlueZ headers)
+    if hasattr(socket, "AF_BLUETOOTH") and hasattr(socket, "BTPROTO_RFCOMM"):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            sock.settimeout(float(timeout_sec))
+            sock.connect((mac, int(channel)))
+            sock.settimeout(None)
+            fd = os.dup(sock.fileno())
+            sock.close()
+            return fd, 0
+        except socket.timeout:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            return -1, errno.ETIMEDOUT
+        except OSError as exc:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if exc.errno not in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                return -1, exc.errno or errno.EIO
+
+    # Portable ctypes fallback (works even if Python lacked bluetooth/bluetooth.h at build time)
     AF_BLUETOOTH = 31
     SOCK_STREAM = 1
     BTPROTO_RFCOMM = 3
-
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    fd = libc.socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM)
-    if fd < 0:
-        return -1
-
-    # Set connect/IO timeout via SO_SNDTIMEO / SO_RCVTIMEO
-    tv = struct.pack("ll", int(timeout_sec), 0)
-    libc.setsockopt(fd, 1, 21, tv, len(tv))  # SOL_SOCKET=1, SO_SNDTIMEO=21
-    libc.setsockopt(fd, 1, 20, tv, len(tv))  # SO_RCVTIMEO=20
-
-    # struct sockaddr_rc { sa_family_t rc_family; bdaddr_t rc_bdaddr[6] (reversed); uint8_t rc_channel; }
     mac_bytes = bytes(int(x, 16) for x in reversed(mac.split(":")))
+    # struct sockaddr_rc { sa_family_t rc_family; bdaddr_t rc_bdaddr[6]; uint8_t rc_channel; }
     addr = struct.pack("<H6sBB", AF_BLUETOOTH, mac_bytes, channel & 0xFF, 0)
-    rc = libc.connect(fd, addr, 10)
-    if rc != 0:
-        os.close(fd)
-        return -1
-    return fd
+    return _connect_bt_fd_nonblock(SOCK_STREAM, BTPROTO_RFCOMM, addr, timeout_sec)
 
 
-def _sdp_find_spp_channels(mac: str) -> List[int]:
-    """Query local sdptool (if present) for Samsung Galaxy Buds SPP RFCOMM channels."""
-    if not shutil.which("sdptool"):
-        return []
+def _open_l2cap_sdp(mac: str, timeout_sec: float = 3.0) -> Tuple[int, int]:
+    """Open an outgoing L2CAP SEQPACKET connection to the remote Bluetooth SDP server (PSM 0x0001)."""
+    if hasattr(socket, "AF_BLUETOOTH") and hasattr(socket, "BTPROTO_L2CAP"):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+            sock.settimeout(float(timeout_sec))
+            sock.connect((mac, 0x0001))
+            sock.settimeout(None)
+            fd = os.dup(sock.fileno())
+            sock.close()
+            return fd, 0
+        except socket.timeout:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            return -1, errno.ETIMEDOUT
+        except OSError as exc:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if exc.errno not in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                return -1, exc.errno or errno.EIO
+
+    AF_BLUETOOTH = 31
+    SOCK_SEQPACKET = 5
+    BTPROTO_L2CAP = 0
+    mac_bytes = bytes(int(x, 16) for x in reversed(mac.split(":")))
+    # struct sockaddr_l2 { uint16 family; uint16 psm; uint8 bdaddr[6]; uint16 cid; uint8 bdaddr_type; uint8 pad; }
+    addr = struct.pack("<HH6sHBB", AF_BLUETOOTH, 0x0001, mac_bytes, 0, 0, 0)
+    return _connect_bt_fd_nonblock(SOCK_SEQPACKET, BTPROTO_L2CAP, addr, timeout_sec)
+
+
+def _sdp_parse_elem(data: bytes, pos: int) -> Tuple[Optional[Tuple[int, Any]], int]:
+    """Decode one Bluetooth SDP Data Element starting at pos."""
+    if pos >= len(data):
+        return None, pos
+    hdr = data[pos]
+    pos += 1
+    etype = hdr >> 3
+    size_idx = hdr & 0x07
+
+    if etype == 0:
+        return (0, None), pos
+
+    if size_idx <= 4:
+        size = 1 << size_idx
+    elif size_idx == 5:
+        if pos + 1 > len(data):
+            return None, len(data)
+        size = data[pos]
+        pos += 1
+    elif size_idx == 6:
+        if pos + 2 > len(data):
+            return None, len(data)
+        size = struct.unpack_from(">H", data, pos)[0]
+        pos += 2
+    else:
+        if pos + 4 > len(data):
+            return None, len(data)
+        size = struct.unpack_from(">I", data, pos)[0]
+        pos += 4
+
+    end = min(len(data), pos + size)
+    raw = data[pos:end]
+    if etype in (6, 7):  # DES / DEA sequence
+        items = []
+        sub = 0
+        while sub < len(raw):
+            elem, nxt = _sdp_parse_elem(raw, sub)
+            if elem is None or nxt <= sub:
+                break
+            items.append(elem)
+            sub = nxt
+        return (etype, items), end
+    if etype == 1:  # Unsigned int
+        val = int.from_bytes(raw, "big") if raw else 0
+        return (1, val), end
+    if etype == 3:  # UUID (2, 4, or 16 bytes)
+        return (3, raw), end
+    return (etype, raw), end
+
+
+def _sdp_extract_rfcomm_channels(attr_lists_bytes: bytes) -> List[int]:
+    """Walk an SDP ServiceSearchAttributeResponse AttributeLists payload and return RFCOMM channels."""
     channels: List[int] = []
+
+    def _walk(elem: Tuple[int, Any]) -> None:
+        etype, val = elem
+        if etype not in (6, 7) or not isinstance(val, list):
+            return
+        # ProtocolDescriptor for RFCOMM is DES [ UUID(0x0003), UINT8(channel) ]
+        if len(val) >= 2 and val[0][0] == 3 and val[1][0] == 1:
+            uuid_raw = val[0][1]
+            is_rfcomm = (
+                (len(uuid_raw) == 2 and uuid_raw == b"\x00\x03")
+                or (len(uuid_raw) == 4 and uuid_raw == b"\x00\x00\x00\x03")
+                or (len(uuid_raw) == 16 and uuid_raw[:4] == b"\x00\x00\x00\x03")
+            )
+            if is_rfcomm:
+                ch = int(val[1][1])
+                if 1 <= ch <= 30 and ch not in channels:
+                    channels.append(ch)
+                return
+        for item in val:
+            _walk(item)
+
+    pos = 0
+    while pos < len(attr_lists_bytes):
+        elem, nxt = _sdp_parse_elem(attr_lists_bytes, pos)
+        if elem is None or nxt <= pos:
+            break
+        _walk(elem)
+        pos = nxt
+    return channels
+
+
+def _sdp_encode_uuid_search_pattern(uuid_str: str) -> bytes:
+    """Encode a 128-bit (or standard Bluetooth Base 16-bit) UUID as an SDP ServiceSearchPattern DES."""
+    u = uuid_str.lower().strip()
+    if u.startswith("0000") and u.endswith("-0000-1000-8000-00805f9b34fb"):
+        u16 = int(u[4:8], 16)
+        return b"\x35\x03\x19" + struct.pack(">H", u16)
+    raw = bytes.fromhex(u.replace("-", ""))
+    return b"\x35\x11\x1c" + raw
+
+
+def _sdp_query_l2cap_uuid(fd: int, uuid_str: str, tx_id: int) -> List[int]:
+    """Run one SDP ServiceSearchAttributeRequest (0x06) for ProtocolDescriptorList (0x0004)."""
+    pattern = _sdp_encode_uuid_search_pattern(uuid_str)
+    attr_id_list = b"\x35\x03\x09\x00\x04"  # DES [ uint16(0x0004 ProtocolDescriptorList) ]
+    max_attr_bytes = struct.pack(">H", 0x0400)
+    cont = b"\x00"
+    attr_payload = bytearray()
+
+    for step in range(8):
+        params = pattern + max_attr_bytes + attr_id_list + cont
+        pdu = struct.pack(">BHH", 0x06, (tx_id + step) & 0xFFFF, len(params)) + params
+        try:
+            os.write(fd, pdu)
+            rlist, _, _ = select.select([fd], [], [], 2.5)
+            if not rlist:
+                break
+            resp = os.read(fd, 4096)
+        except OSError:
+            break
+        if len(resp) < 7 or resp[0] != 0x07:
+            break
+        byte_count = struct.unpack_from(">H", resp, 5)[0]
+        body_end = 7 + byte_count
+        if body_end >= len(resp):
+            break
+        attr_payload.extend(resp[7:body_end])
+        c_len = resp[body_end]
+        if c_len == 0 or body_end + 1 + c_len > len(resp):
+            break
+        cont = resp[body_end : body_end + 1 + c_len]
+
+    return _sdp_extract_rfcomm_channels(bytes(attr_payload))
+
+
+def _sdp_find_spp_channels_l2cap(mac: str) -> Tuple[List[int], List[int]]:
+    """Query the earbuds' SDP server directly over L2CAP PSM 1 (zero external tools needed).
+
+    Returns (primary_channels, secondary_channels) where primary_channels are
+    specifically matched to Samsung's UUID_SPP_NEW / UUID_SPP_LEGACY.
+    """
+    primary: List[int] = []
+    secondary: List[int] = []
+    fd, err = _open_l2cap_sdp(mac, timeout_sec=3.0)
+    if fd < 0:
+        _log(f"L2CAP SDP connect failed for {mac}: errno={err} ({errno.errorcode.get(err, err)})")
+        return primary, secondary
+    try:
+        for idx, uuid in enumerate((UUID_SPP_NEW, UUID_SPP_LEGACY, UUID_SPP_STANDARD)):
+            chs = _sdp_query_l2cap_uuid(fd, uuid, 0x0100 + idx * 16)
+            if chs:
+                _log(f"L2CAP SDP {uuid} -> channels {chs}")
+            target_list = primary if uuid in (UUID_SPP_NEW, UUID_SPP_LEGACY) else secondary
+            for ch in chs:
+                if ch not in primary and ch not in secondary:
+                    target_list.append(ch)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return primary, secondary
+
+
+def _sdp_find_spp_channels(mac: str) -> Tuple[List[int], List[int]]:
+    """Find Galaxy Buds SPP RFCOMM channels via pure-Python L2CAP SDP, with sdptool fallback."""
+    primary, secondary = _sdp_find_spp_channels_l2cap(mac)
+    if primary or secondary:
+        return primary, secondary
+
+    if not shutil.which("sdptool"):
+        return [], []
     try:
         res = subprocess.run(
             ["sdptool", "browse", mac],
@@ -308,65 +618,129 @@ def _sdp_find_spp_channels(mac: str) -> List[int]:
             check=False,
         )
         if res.returncode != 0 or not res.stdout:
-            return []
+            return [], []
         blocks = re.split(r"\n(?=Service Name:|Service RecHandle:)", res.stdout)
-        priority: List[int] = []
-        secondary: List[int] = []
         for blk in blocks:
             ch_m = re.search(r"Channel:\s*(\d+)", blk)
             if not ch_m:
                 continue
             ch = int(ch_m.group(1))
+            if not (1 <= ch <= 30):
+                continue
             low = blk.lower()
-            if UUID_SPP_NEW in low or "2e73a4ad" in low:
-                if ch not in priority:
-                    priority.append(ch)
-            elif "0x1101" in low or "0x1102" in low or "serial port" in low or "spp" in low:
-                if ch not in secondary:
+            if UUID_SPP_NEW in low or "2e73a4ad" in low or UUID_SPP_LEGACY in low:
+                if ch not in primary:
+                    primary.append(ch)
+            elif "0x1101" in low or "serial port" in low or "spp" in low:
+                if ch not in primary and ch not in secondary:
                     secondary.append(ch)
-        channels = priority + [c for c in secondary if c not in priority]
+        if primary or secondary:
+            _log(f"sdptool browse -> primary={primary}, secondary={secondary}")
     except Exception:
         pass
-    return channels
+    return primary, secondary
 
 
-def _open_rfcomm_verified(mac: str, channels: List[int]) -> Tuple[int, List[Tuple[int, bytes]]]:
-    """Connect over direct RFCOMM and verify the peer speaks Samsung Buds SPP framing."""
+def _verify_spp_fd(fd: int, timeout_sec: float = 1.6, send_handshake: bool = True) -> Tuple[bool, bool, List[Tuple[int, bytes]]]:
+    """Verify an open RFCOMM fd speaks Samsung Galaxy Buds SPP framing (0xFD..0xDD + CRC16).
+
+    Returns (verified_spp, rejected_non_spp, initial_packets).
+    """
     handshake = encode_spp_message(MSG_MANAGER_INFO, bytes([1, 1, 34]))
-    first_fallback_fd = -1
-    for ch in channels:
-        fd = _open_rfcomm_direct(mac, ch, timeout_sec=2)
-        if fd < 0:
-            continue
-        try:
+    buf = bytearray()
+    sent_retry = False
+    start = time.monotonic()
+    deadline = start + timeout_sec
+    try:
+        if send_handshake:
             os.write(fd, handshake)
-            buf = bytearray()
-            deadline = time.monotonic() + 0.85
-            while time.monotonic() < deadline:
-                rem = max(0.05, deadline - time.monotonic())
-                rlist, _, _ = select.select([fd], [], [], rem)
-                if not rlist:
-                    break
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if send_handshake and not sent_retry and (now - start) >= max(0.55, timeout_sec * 0.45):
+                try:
+                    os.write(fd, handshake)
+                except OSError:
+                    return False, True, []
+                sent_retry = True
+            rem = max(0.05, min(0.3, deadline - now))
+            rlist, _, _ = select.select([fd], [], [], rem)
+            if not rlist:
+                continue
+            try:
                 chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                pkts = decode_spp_stream(buf)
-                if pkts:
-                    if first_fallback_fd >= 0:
-                        try:
-                            os.close(first_fallback_fd)
-                        except OSError:
-                            pass
-                    return fd, pkts
-                # Reject AT/HFP channels immediately
-                if b"AT+" in buf or b"\r\nOK\r\n" in buf:
-                    break
+            except OSError as exc:
+                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                return False, True, []
+            if not chunk:
+                # Peer closed the channel immediately (e.g. non-SPP / wrong service)
+                return False, True, []
+            buf.extend(chunk)
+            # Reject AT/HFP or ASCII-protocol channels before decode_spp_stream trims non-SOM bytes
+            if b"AT+" in buf or b"\r\nOK\r\n" in buf or b"ERROR\r\n" in buf:
+                return False, True, []
+            pkts = decode_spp_stream(buf)
+            if pkts:
+                return True, False, pkts
+    except OSError:
+        return False, True, []
+    return False, False, []
+
+
+def _open_rfcomm_verified(
+    mac: str,
+    channels: List[int],
+    *,
+    sdp_confirmed: Optional[List[int]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Tuple[int, List[Tuple[int, bytes]], str]:
+    """Connect over direct RFCOMM and verify the peer speaks Samsung Buds SPP framing.
+
+    Only returns a verified Samsung SPP fd (or a quiet SDP-confirmed UUID_SPP_NEW fd).
+    Never blindly attaches to unverified non-SPP channels like HFP/AutoSwitch.
+    """
+    confirmed_set = set(sdp_confirmed or [])
+    quiet_confirmed_ch: int = -1
+    err_counts: Dict[str, int] = {}
+
+    for ch in channels:
+        if cancel_check is not None and cancel_check():
+            return -1, [], "cancelled"
+        is_confirmed = ch in confirmed_set
+        connect_timeout = 3.0 if is_confirmed else 1.8
+        fd, err = _open_rfcomm_direct(mac, ch, timeout_sec=connect_timeout)
+        if fd < 0:
+            ename = errno.errorcode.get(err, str(err))
+            err_counts[ename] = err_counts.get(ename, 0) + 1
+            continue
+
+        verify_timeout = 1.8 if is_confirmed else 1.1
+        ok, rejected, pkts = _verify_spp_fd(fd, timeout_sec=verify_timeout, send_handshake=True)
+        if ok:
+            _log(f"Direct RFCOMM channel {ch} verified ({len(pkts)} initial pkt(s))")
+            return fd, pkts, f"rfcomm ch {ch}"
+
+        try:
+            os.close(fd)
         except OSError:
             pass
-        # Keep the first responsive non-AT channel only as last resort if none answered within 0.85s
-        os.close(fd)
-    return first_fallback_fd, []
+
+        if rejected:
+            _log(f"Direct RFCOMM channel {ch} rejected (closed or non-SPP)")
+        elif is_confirmed and quiet_confirmed_ch < 0:
+            _log(f"Direct RFCOMM SDP-confirmed channel {ch} stayed open but quiet during probe")
+            quiet_confirmed_ch = ch
+
+    # If an SDP-confirmed Samsung UUID channel stayed open (not rejected) but was quiet
+    # during the initial probe (e.g. buds waking from case), open it cleanly once more.
+    if quiet_confirmed_ch > 0 and (cancel_check is None or not cancel_check()):
+        fd, err = _open_rfcomm_direct(mac, quiet_confirmed_ch, timeout_sec=3.0)
+        if fd >= 0:
+            _log(f"Re-opened SDP-confirmed channel {quiet_confirmed_ch} (quiet fallback)")
+            return fd, [], f"rfcomm sdp ch {quiet_confirmed_ch}"
+
+    summary = ", ".join(f"{k}x{v}" for k, v in sorted(err_counts.items())) or "no SPP reply"
+    return -1, [], summary
 
 
 def _parse_dbus_send_objects(text: str) -> List[Dict[str, Any]]:
@@ -571,8 +945,15 @@ if HAS_DBUS_GLIB:
     class _BluezSppProfile(dbus.service.Object):
         """org.bluez.Profile1 handler that receives connected RFCOMM file descriptors."""
 
-        def __init__(self, bus: Any, path: str, on_fd: Callable[[int, str], None], on_disc: Callable[[str], None]):
+        def __init__(
+            self,
+            bus: Any,
+            path: str,
+            on_fd: Callable[[int, str, str], None],
+            on_disc: Callable[[str, str], None],
+        ):
             super().__init__(bus, path)
+            self._path = path
             self._on_fd = on_fd
             self._on_disc = on_disc
 
@@ -583,11 +964,11 @@ if HAS_DBUS_GLIB:
         @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}", out_signature="")
         def NewConnection(self, device: str, fd: Any, properties: Dict[str, Any]) -> None:
             raw_fd = fd.take()
-            self._on_fd(raw_fd, str(device))
+            self._on_fd(raw_fd, str(device), self._path)
 
         @dbus.service.method("org.bluez.Profile1", in_signature="o", out_signature="")
         def RequestDisconnection(self, device: str) -> None:
-            self._on_disc(str(device))
+            self._on_disc(str(device), self._path)
 else:
     _BluezSppProfile = None  # type: ignore
 
@@ -596,13 +977,19 @@ class GalaxyBudsController:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._fd: int = -1
-        self._stop_rx = threading.Event()
+        self._conn_gen: int = 0
         self._rx_thread: Optional[threading.Thread] = None
         self._dbus_thread: Optional[threading.Thread] = None
         self._glib_loop: Any = None
         self._bus: Any = None
         self._profile: Any = None
+        self._profile_path: str = ""
         self._profile_registered_uuid: str = ""
+        self._profile_seq: int = 0
+        self._pending_profile_path: str = ""
+        self._active_profile_path: str = ""
+        self._active_dev_path: str = ""
+        self._active_profile_uuid: str = ""
         self._pending_fd_event = threading.Event()
         self._pending_fd: int = -1
 
@@ -667,7 +1054,7 @@ class GalaxyBudsController:
 
     def _init_dbus_loop(self) -> None:
         if not HAS_DBUS_GLIB:
-            # Pure-stdlib CLI + direct AF_BLUETOOTH RFCOMM fallback mode
+            _log("Init: python3-dbus/GLib unavailable, using CLI + L2CAP SDP + direct RFCOMM mode")
             return
         try:
             dbus.mainloop.glib.threads_init()
@@ -676,48 +1063,112 @@ class GalaxyBudsController:
             self._glib_loop = GLib.MainLoop()
             self._dbus_thread = threading.Thread(target=self._glib_loop.run, daemon=True)
             self._dbus_thread.start()
-        except Exception:
-            # Fall back transparently to CLI + direct RFCOMM mode
+            _log("Init: BlueZ D-Bus + GLib loop ready")
+        except Exception as exc:
+            _log(f"Init: BlueZ D-Bus init failed ({exc}), falling back to CLI + direct RFCOMM")
             self._bus = None
 
-    def _on_profile_fd(self, fd: int, _dev_path: str) -> None:
-        self._pending_fd = fd
-        self._pending_fd_event.set()
+    def _on_profile_fd(self, fd: int, dev_path: str, profile_path: str) -> None:
+        with self._lock:
+            if profile_path != self._pending_profile_path or self._pending_fd >= 0:
+                _log(f"Ignoring stale Profile1 NewConnection for {dev_path} on {profile_path}")
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return
+            self._pending_fd = fd
+            self._pending_fd_event.set()
 
-    def _on_profile_disconnect(self, _dev_path: str) -> None:
-        self.disconnect()
+    def _on_profile_disconnect(self, dev_path: str, profile_path: str) -> None:
+        with self._lock:
+            if (
+                profile_path != self._active_profile_path
+                or self._fd < 0
+                or self.state.get("connecting")
+            ):
+                _log(f"Ignoring stale Profile1 RequestDisconnection for {dev_path} on {profile_path}")
+                return
+            self._conn_gen += 1
+            old_fd = self._fd
+            self._fd = -1
+            self._active_profile_path = ""
+            self._active_dev_path = ""
+            self._active_profile_uuid = ""
+        try:
+            os.close(old_fd)
+        except OSError:
+            pass
+        _log(f"Profile1 RequestDisconnection closed active link for {dev_path}")
+        self.state["connected"] = False
+        self.state["connecting"] = False
+        self.state["findMyBuds"] = False
+        self.state["statusText"] = "Connection lost (Bluetooth profile disconnected)"
+        self._emit()
 
-    def _ensure_profile(self, uuid: str) -> bool:
+    def _unregister_profile(self) -> None:
+        if not HAS_DBUS_GLIB or self._bus is None:
+            return
+        prof = self._profile
+        path = self._profile_path
+        self._profile = None
+        self._profile_path = ""
+        self._profile_registered_uuid = ""
+        if path:
+            try:
+                mgr = dbus.Interface(
+                    self._bus.get_object("org.bluez", "/org/bluez"),
+                    "org.bluez.ProfileManager1",
+                )
+                mgr.UnregisterProfile(path)
+            except Exception:
+                pass
+        if prof is not None:
+            try:
+                prof.remove_from_connection()
+            except Exception:
+                pass
+
+    def _ensure_profile(self, uuid: str) -> Tuple[bool, str]:
         if not HAS_DBUS_GLIB or self._bus is None or _BluezSppProfile is None:
-            return False
+            return False, ""
         try:
             mgr = dbus.Interface(
                 self._bus.get_object("org.bluez", "/org/bluez"),
                 "org.bluez.ProfileManager1",
             )
-            if self._profile is not None and self._profile_registered_uuid != uuid:
-                try:
-                    mgr.UnregisterProfile(PROFILE_OBJ_PATH)
-                except Exception:
-                    pass
-                self._profile.remove_from_connection()
-                self._profile = None
-                self._profile_registered_uuid = ""
-            if self._profile is None:
-                self._profile = _BluezSppProfile(
-                    self._bus, PROFILE_OBJ_PATH, self._on_profile_fd, self._on_profile_disconnect
-                )
+            # Always register on a fresh unique path when switching UUID or re-registering
+            if self._profile is not None:
+                self._unregister_profile()
+
+            self._profile_seq += 1
+            path = f"{PROFILE_OBJ_PREFIX}_{os.getpid()}_{self._profile_seq}"
+            prof = _BluezSppProfile(
+                self._bus, path, self._on_profile_fd, self._on_profile_disconnect
+            )
+            try:
                 opts = {
                     "Role": "client",
                     "AutoConnect": dbus.Boolean(False),
                 }
-                mgr.RegisterProfile(PROFILE_OBJ_PATH, uuid, opts)
-                self._profile_registered_uuid = uuid
-            return True
-        except Exception:
-            return False
+                mgr.RegisterProfile(path, uuid, opts)
+            except Exception as exc:
+                _log(f"RegisterProfile({uuid}) failed: {exc}")
+                try:
+                    prof.remove_from_connection()
+                except Exception:
+                    pass
+                return False, ""
 
-    def list_devices(self) -> List[Dict[str, Any]]:
+            self._profile = prof
+            self._profile_path = path
+            self._profile_registered_uuid = uuid
+            return True, path
+        except Exception as exc:
+            _log(f"_ensure_profile({uuid}) error: {exc}")
+            return False, ""
+
+    def list_devices(self, emit: bool = True) -> List[Dict[str, Any]]:
         """Return paired Bluetooth devices from BlueZ, prioritizing Galaxy Buds."""
         devices: List[Dict[str, Any]] = []
         if HAS_DBUS_GLIB and self._bus is not None:
@@ -758,17 +1209,72 @@ class GalaxyBudsController:
 
         devices.sort(key=lambda d: (not d["isBuds"], not d["btConnected"], d["name"].lower()))
         self.state["devices"] = devices
-        self._emit()
+        if emit:
+            self._emit()
         return devices
+
+    def _close_active_link(self, *, disconnect_profile: bool = False) -> None:
+        with self._lock:
+            old_fd = self._fd
+            self._fd = -1
+            dev_path = self._active_dev_path
+            prof_uuid = self._active_profile_uuid
+            self._active_profile_path = ""
+            self._active_dev_path = ""
+            self._active_profile_uuid = ""
+            self._pending_profile_path = ""
+            pending_fd = self._pending_fd
+            self._pending_fd = -1
+
+        if old_fd >= 0:
+            try:
+                if self.state.get("findMyBuds"):
+                    pkt = encode_spp_message(MSG_FIND_MY_EARBUDS_STOP, b"")
+                    os.write(old_fd, pkt)
+            except OSError:
+                pass
+            try:
+                os.close(old_fd)
+            except OSError:
+                pass
+
+        if pending_fd >= 0:
+            try:
+                os.close(pending_fd)
+            except OSError:
+                pass
+
+        if disconnect_profile and HAS_DBUS_GLIB and self._bus is not None and dev_path and prof_uuid:
+            try:
+                dev_iface = dbus.Interface(
+                    self._bus.get_object("org.bluez", dev_path),
+                    "org.bluez.Device1",
+                )
+                dev_iface.DisconnectProfile(prof_uuid, timeout=3)
+            except Exception:
+                pass
 
     def connect(self, mac: str = "") -> bool:
         """Connect to the specified (or auto-detected) Galaxy Buds device."""
-        threading.Thread(target=self._connect_worker, args=(mac,), daemon=True).start()
+        with self._lock:
+            self._conn_gen += 1
+            gen = self._conn_gen
+        threading.Thread(target=self._connect_worker, args=(mac, gen), daemon=True).start()
         return True
 
-    def _connect_worker(self, mac: str) -> None:
-        self.disconnect(silent=True)
-        devices = self.list_devices()
+    def _is_stale(self, gen: int) -> bool:
+        with self._lock:
+            return gen != self._conn_gen
+
+    def _connect_worker(self, mac: str, gen: int) -> None:
+        self._close_active_link(disconnect_profile=True)
+        if self._is_stale(gen):
+            return
+
+        devices = self.list_devices(emit=False)
+        if self._is_stale(gen):
+            return
+
         target = None
         if mac:
             for d in devices:
@@ -789,13 +1295,22 @@ class GalaxyBudsController:
             return
 
         self.state["connecting"] = True
+        self.state["connected"] = False
         self.state["deviceName"] = target["name"]
         self.state["deviceMac"] = target["address"]
         self.state["statusText"] = f"Connecting to {target['name']}..."
         self._emit()
+        _log(
+            f"Connect gen={gen} target={target['name']} ({target['address']}) "
+            f"btConnected={target['btConnected']} hasSppNew={target['hasSppNew']} dbus={HAS_DBUS_GLIB and self._bus is not None}"
+        )
 
         fd = -1
         initial_pkts: List[Tuple[int, bytes]] = []
+        used_profile_path = ""
+        used_profile_uuid = ""
+        diag_parts: List[str] = []
+
         # Method 1: BlueZ ProfileManager1 + ConnectProfile (when python3-dbus + GLib are available)
         if HAS_DBUS_GLIB and self._bus is not None:
             try:
@@ -803,55 +1318,157 @@ class GalaxyBudsController:
                 dev_iface = dbus.Interface(dev_obj, "org.bluez.Device1")
                 if not target["btConnected"]:
                     try:
-                        dev_iface.Connect()
-                        time.sleep(0.8)
-                    except Exception:
-                        pass
+                        dev_iface.Connect(timeout=8)
+                        time.sleep(1.2)
+                    except Exception as exc:
+                        _log(f"Device1.Connect() note: {exc}")
 
-                for uuid in (UUID_SPP_NEW, UUID_SPP_STANDARD, UUID_SPP_LEGACY):
-                    self._pending_fd = -1
-                    self._pending_fd_event.clear()
-                    if not self._ensure_profile(uuid):
+                uuids_to_try = (
+                    (UUID_SPP_NEW, UUID_SPP_LEGACY, UUID_SPP_STANDARD)
+                    if target.get("hasSppNew") or "buds" in target["name"].lower()
+                    else (UUID_SPP_NEW, UUID_SPP_STANDARD, UUID_SPP_LEGACY)
+                )
+                for uuid in uuids_to_try:
+                    if self._is_stale(gen):
+                        return
+                    ok_prof, prof_path = self._ensure_profile(uuid)
+                    if not ok_prof:
                         continue
-                    try:
-                        dev_iface.ConnectProfile(uuid, timeout=8)
-                    except Exception:
-                        pass
-                    if self._pending_fd_event.wait(timeout=3.0) and self._pending_fd >= 0:
-                        fd = self._pending_fd
+                    with self._lock:
+                        self._pending_fd = -1
+                        self._pending_profile_path = prof_path
+                        self._pending_fd_event.clear()
+
+                    last_err = ""
+                    for attempt in range(2):
+                        try:
+                            dev_iface.ConnectProfile(uuid, timeout=8)
+                            last_err = ""
+                            break
+                        except Exception as exc:
+                            last_err = str(exc)
+                            if attempt == 0 and ("AlreadyConnected" in last_err or "InProgress" in last_err):
+                                _log(f"ConnectProfile({uuid}) returned {last_err}; resetting profile and retrying")
+                                try:
+                                    dev_iface.DisconnectProfile(uuid, timeout=4)
+                                except Exception:
+                                    pass
+                                time.sleep(0.5)
+                                continue
+                            break
+
+                    got_fd = self._pending_fd_event.wait(timeout=3.0)
+                    with self._lock:
+                        cand_fd = self._pending_fd if got_fd else -1
+                        self._pending_fd = -1
+                        self._pending_profile_path = ""
+
+                    if cand_fd >= 0:
+                        if uuid == UUID_SPP_STANDARD:
+                            # Verify generic 0x1101 really speaks Samsung Buds SPP before accepting
+                            ok_spp, _rej, pkts = _verify_spp_fd(cand_fd, timeout_sec=1.5, send_handshake=True)
+                            if not ok_spp:
+                                _log(f"BlueZ ConnectProfile({uuid}) did not speak Samsung SPP; closing")
+                                try:
+                                    os.close(cand_fd)
+                                except OSError:
+                                    pass
+                                try:
+                                    dev_iface.DisconnectProfile(uuid, timeout=3)
+                                except Exception:
+                                    pass
+                                continue
+                            initial_pkts = pkts
+                        fd = cand_fd
+                        used_profile_path = prof_path
+                        used_profile_uuid = uuid
+                        _log(f"Connected via BlueZ Profile1 ({uuid})")
                         break
-            except Exception:
-                pass
+                    elif last_err:
+                        short_err = last_err.splitlines()[0][:80]
+                        _log(f"BlueZ ConnectProfile({uuid}) failed: {short_err}")
+                        if uuid == UUID_SPP_NEW:
+                            diag_parts.append(f"BlueZ: {short_err}")
+            except Exception as exc:
+                _log(f"Method 1 error: {exc}")
+                diag_parts.append(f"BlueZ: {exc}")
         elif not target["btConnected"]:
             _bt_connect_cli(target.get("path", ""), target["address"])
-            time.sleep(0.8)
+            # Give ACL/A2DP up to 2.0s to settle before querying SDP/RFCOMM
+            for _ in range(5):
+                if self._is_stale(gen):
+                    return
+                time.sleep(0.4)
+                refreshed = _list_devices_cli()
+                if any(d["address"].upper() == target["address"].upper() and d["btConnected"] for d in refreshed):
+                    time.sleep(0.4)
+                    break
 
-        # Method 2: Direct RFCOMM socket fallback with SPP handshake verification (zero external Python deps)
+        if self._is_stale(gen):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return
+
+        # Method 2: Pure-Python L2CAP SDP discovery + verified direct AF_BLUETOOTH RFCOMM
         if fd < 0:
-            sdp_channels = _sdp_find_spp_channels(target["address"])
-            probe_channels = sdp_channels + [c for c in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) if c not in sdp_channels]
-            fd, initial_pkts = _open_rfcomm_verified(target["address"], probe_channels)
-            if fd < 0:
-                # Last-resort raw connect on common Buds SPP channels if buds were quiet during probe
-                for ch in (sdp_channels or [1, 2, 3, 4, 5]):
-                    cand = _open_rfcomm_direct(target["address"], ch, timeout_sec=3)
-                    if cand >= 0:
-                        fd = cand
-                        break
+            # Release any unused BlueZ Profile1 registration before opening raw RFCOMM
+            self._unregister_profile()
+            primary_sdp, secondary_sdp = _sdp_find_spp_channels(target["address"])
+            if self._is_stale(gen):
+                return
+
+            all_channels = list(range(1, 31))
+            probe_channels = primary_sdp + [c for c in secondary_sdp if c not in primary_sdp]
+            probe_channels += [c for c in all_channels if c not in probe_channels]
+            _log(
+                f"Method 2 RFCOMM probe: primary_sdp={primary_sdp}, secondary_sdp={secondary_sdp}, "
+                f"total_candidates={len(probe_channels)}"
+            )
+            fd, initial_pkts, rfcomm_info = _open_rfcomm_verified(
+                target["address"],
+                probe_channels,
+                sdp_confirmed=primary_sdp,
+                cancel_check=lambda: self._is_stale(gen),
+            )
+            if fd < 0 and rfcomm_info != "cancelled":
+                sdp_note = f"SDP={primary_sdp or secondary_sdp or 'none'}"
+                diag_parts.append(f"{sdp_note}, RFCOMM: {rfcomm_info}")
+
+        if self._is_stale(gen):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return
 
         if fd < 0:
+            diag = "; ".join(diag_parts)
+            _log(f"Connect gen={gen} FAILED ({diag})")
             self.state["connecting"] = False
             self.state["connected"] = False
             self.state["statusText"] = (
                 f"Could not open SPP channel for {target['name']}. "
                 "Make sure the charging case is open or the earbuds are in your ears."
+                + (f" [{diag}]" if diag else "")
             )
             self._emit()
             return
 
         with self._lock:
+            if gen != self._conn_gen:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return
             self._fd = fd
-            self._stop_rx.clear()
+            self._active_profile_path = used_profile_path
+            self._active_dev_path = target["path"] if used_profile_path else ""
+            self._active_profile_uuid = used_profile_uuid
 
         self.state["connecting"] = False
         self.state["connected"] = True
@@ -861,29 +1478,22 @@ class GalaxyBudsController:
         for msg_id, payload in initial_pkts:
             self._handle_message(msg_id, payload)
 
-        self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
+        self._rx_thread = threading.Thread(target=self._rx_loop, args=(gen, fd), daemon=True)
         self._rx_thread.start()
 
         # Handshake: send MANAGER_INFO (Samsung device type=1, Android SDK 34) + request version
         time.sleep(0.15)
-        self._send(MSG_MANAGER_INFO, bytes([1, 1, 34]))
-        time.sleep(0.15)
-        self._send(MSG_DEBUG_GET_VERSION)
+        if not self._is_stale(gen):
+            if not initial_pkts:
+                self._send(MSG_MANAGER_INFO, bytes([1, 1, 34]))
+                time.sleep(0.15)
+            self._send(MSG_DEBUG_GET_VERSION)
 
     def disconnect(self, silent: bool = False) -> None:
-        self._stop_rx.set()
         with self._lock:
-            if self._fd >= 0:
-                try:
-                    if self.state.get("findMyBuds"):
-                        self._send_locked(MSG_FIND_MY_EARBUDS_STOP, b"")
-                except Exception:
-                    pass
-                try:
-                    os.close(self._fd)
-                except OSError:
-                    pass
-                self._fd = -1
+            self._conn_gen += 1
+        self._close_active_link(disconnect_profile=True)
+        self._unregister_profile()
         self.state["connected"] = False
         self.state["connecting"] = False
         self.state["findMyBuds"] = False
@@ -911,29 +1521,38 @@ class GalaxyBudsController:
         with self._lock:
             return self._send_locked(msg_id, payload)
 
-    def _rx_loop(self) -> None:
+    def _rx_loop(self, gen: int, fd: int) -> None:
         buf = bytearray()
-        while not self._stop_rx.is_set():
-            with self._lock:
-                fd = self._fd
-            if fd < 0:
-                break
+        reason = ""
+        while not self._is_stale(gen):
             try:
-                rlist, _, _ = select.select([fd], [], [], 0.5)
-                if not rlist:
+                rlist, _, xlist = select.select([fd], [], [fd], 0.5)
+                if not rlist and not xlist:
                     continue
                 chunk = os.read(fd, 4096)
                 if not chunk:
+                    reason = "closed by earbuds"
                     break
                 buf.extend(chunk)
                 for msg_id, payload in decode_spp_stream(buf):
                     self._handle_message(msg_id, payload)
-            except OSError:
+            except OSError as exc:
+                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                reason = errno.errorcode.get(exc.errno or 0, str(exc))
                 break
 
-        if not self._stop_rx.is_set():
-            self.disconnect(silent=True)
-            self.state["statusText"] = "Connection lost"
+        if not self._is_stale(gen):
+            _log(f"RX loop gen={gen} ended unexpectedly: {reason}")
+            with self._lock:
+                if gen != self._conn_gen:
+                    return
+                self._conn_gen += 1
+            self._close_active_link(disconnect_profile=False)
+            self.state["connected"] = False
+            self.state["connecting"] = False
+            self.state["findMyBuds"] = False
+            self.state["statusText"] = f"Connection lost ({reason})" if reason else "Connection lost"
             self._emit()
 
     def _handle_message(self, msg_id: int, p: bytes) -> None:

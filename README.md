@@ -9,7 +9,7 @@
   Pure QML + Python (PyOtherSide) &bull; Direct BlueZ 5 RFCOMM/SPP &bull; Active Cover
 </p>
 
-> **Latest Update (`v0.3.0` — December 16, 2026):** Added full **Android & Sailfish media playback control** (including YouTube Music, Spotify, VLC, and other Android players) right inside the app and Active Cover—with live track metadata, Previous / Play-Pause / Next buttons, automatic pause on earbud removal, and seamless BlueZ AVRCP/MPRIS2 stem-pinch routing (1x Play/Pause, 2x Next, 3x Previous). To update, pull the latest changes with `git pull` inside your `harbour-galaxybuds` folder and re-run `./install.sh root@192.168.2.15` from your PC (or `devel-su ./install.sh` directly on your phone). Then simply reopen the **Galaxy Buds** app from the Sailfish OS App Grid.
+> **Latest Update (`v0.3.1` — December 17, 2026):** Fixed immediate disconnects after connecting (and `"Could not open SPP channel..."` errors) on Sailfish OS devices without `python3-dbus`/`sdptool` or with busy BlueZ profiles. Added a built-in pure-Python Bluetooth L2CAP SDP client to look up the exact Samsung `UUID_SPP_NEW` RFCOMM channel, removed the unsafe blind channel `[1..5]` fallback, hardened BlueZ `Profile1` disconnect handling against stale-callback races, and added wrapped status diagnostics plus a lightweight `~/.cache/harbour-galaxybuds/connection.log` trace. To update, run `git pull` inside your `harbour-galaxybuds` folder and re-run `./install.sh root@192.168.2.15` from your PC (or `devel-su ./install.sh` directly on your phone), then reopen the **Galaxy Buds** app.
 
 ---
 

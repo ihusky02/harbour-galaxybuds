@@ -194,6 +194,21 @@ Page {
                 onClicked: appWindow.connectDevice(appWindow.deviceMac)
             }
 
+            Label {
+                visible: !appWindow.connected
+                         && !appWindow.connecting
+                         && appWindow.statusText.length > 0
+                         && appWindow.statusText !== "Disconnected"
+                         && appWindow.statusText !== "Initializing..."
+                x: Theme.horizontalPageMargin
+                width: parent.width - Theme.horizontalPageMargin * 2
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
+                font.pixelSize: Theme.fontSizeExtraSmall
+                color: Theme.secondaryHighlightColor
+                text: appWindow.statusText
+            }
+
             // --- Noise Controls ---
             SectionHeader {
                 text: "Noise controls"
@@ -479,6 +494,7 @@ Page {
                 delegate: BackgroundItem {
                     width: contentColumn.width
                     height: Theme.itemSizeMedium
+                    enabled: !appWindow.connecting
                     onClicked: appWindow.connectDevice(modelData.address)
 
                     Column {
